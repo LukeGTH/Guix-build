@@ -2,7 +2,7 @@
              (gnu system accounts)
              (srfi srfi-1))
 (use-service-modules networking ssh)
-(use-package-modules admin base bash guile package-management ssh)
+(use-package-modules base bash package-management ssh)
 
 ;; Grupos exigidos pelo paranoid networking do Android (kernels <= 4.14)
 (define %android-groups
@@ -63,12 +63,8 @@
                 (remove (lambda (u) (string=? (user-account-name u) "root"))
                         %base-user-accounts)))
 
-  (packages (append (list guix
-                          guile-3.0
-                          bash
-                          coreutils
-                          sudo)
-                    %base-packages))
+  ;; %base-packages já traz guile-3.0-latest (3.0.11), bash, coreutils e sudo
+  (packages (cons guix %base-packages))
 
   (services (list (service static-networking-service-type
                            (list %loopback-static-networking))
