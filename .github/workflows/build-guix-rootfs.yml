@@ -44,7 +44,7 @@ jobs:
 
       - name: Liberar espaço em disco
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/lib/jvm
           df -h
 
       - name: Instalar dependências e GNU Guix
@@ -114,6 +114,8 @@ jobs:
           ROOTFS_DIR="${WORK_DIR}/rootfs"
           sudo rm -rf "${WORK_DIR}"
           mkdir -p "${ROOTFS_DIR}"
+
+          df -h
 
           if [ -f "channels.scm" ]; then
             IMAGE_PATH=$(sudo -i guix time-machine -C "$GITHUB_WORKSPACE/channels.scm" -- \
@@ -258,6 +260,23 @@ jobs:
           cd "$GITHUB_WORKSPACE/dist"
           sha256sum "$(basename "${OUT_FILE}")" > "$(basename "${OUT_FILE}").sha256"
           ls -lh
+
+      - name: Diagnóstico de falha (último log do Guix e disco)
+        if: failure()
+        run: |
+          echo "=== Espaço em disco ==="
+          df -h
+          echo "=== Logs de image.tar.gz.drv ==="
+          for LOG in $(sudo find /var/log/guix/drvs -name '*image.tar.gz.drv*' 2>/dev/null || true); do
+            echo "--- $LOG ---"
+            sudo zcat -f "$LOG" | tail -n 120
+          done
+          echo "=== Último log modificado em /var/log/guix/drvs ==="
+          LAST_LOG=$(sudo find /var/log/guix/drvs -type f -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -n 1 | cut -d' ' -f2- || true)
+          if [ -n "${LAST_LOG}" ]; then
+            echo "--- $LAST_LOG ---"
+            sudo zcat -f "${LAST_LOG}" | tail -n 120
+          fi
 
       - name: Publicar artifact
         uses: actions/upload-artifact@v4
