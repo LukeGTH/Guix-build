@@ -50,7 +50,7 @@ jobs:
       - name: Instalar dependências e GNU Guix
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends uidmap gnupg tar wget xz-utils python3
+          sudo apt-get install -y --no-install-recommends uidmap gnupg tar wget xz-utils python3 ca-certificates
 
           cd /tmp
           wget -q https://guix.gnu.org/guix-install.sh
@@ -72,20 +72,43 @@ jobs:
 
       - name: Atualizar canais (guix pull / time-machine)
         run: |
+          set -euo pipefail
           sudo mkdir -p /tmp/guix-cache /root/.cache
           sudo chown -hR root:root /tmp/guix-cache
           sudo rm -rf /root/.cache/guix
           sudo ln -s /tmp/guix-cache /root/.cache/guix
 
+          CERT_ENV="SSL_CERT_DIR=/etc/ssl/certs SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"
+
           if [ -f "channels.scm" ]; then
-            sudo -i guix time-machine -C "$GITHUB_WORKSPACE/channels.scm" -- describe
+            sudo -i env $CERT_ENV guix time-machine -C "$GITHUB_WORKSPACE/channels.scm" -- describe
           else
-            sudo -i guix pull
+            PULLED=0
+            for URL in \
+              "https://codeberg.org/guix/guix.git" \
+              "https://git.guix.gnu.org/guix.git" \
+              "git://git.savannah.gnu.org/guix.git"; do
+              for TRY in 1 2; do
+                echo "Tentativa ${TRY} via ${URL}..."
+                if sudo -i env $CERT_ENV guix pull --url="${URL}"; then
+                  PULLED=1
+                  break 2
+                fi
+                sleep 10
+              done
+            done
+
+            if [ "${PULLED}" -ne 1 ]; then
+              echo "Erro: falha no guix pull em todos os espelhos."
+              exit 1
+            fi
+
             sudo -i guix describe
           fi
 
       - name: Gerar e preparar rootfs .tar.xz para Droidspaces
         run: |
+          set -euo pipefail
           mkdir -p "$GITHUB_WORKSPACE/dist"
           WORK_DIR="/tmp/guix-droidspaces"
           ROOTFS_DIR="${WORK_DIR}/rootfs"
@@ -103,6 +126,11 @@ jobs:
               --image-type=tarball \
               --system="${GUIX_SYSTEM}" \
               "$GITHUB_WORKSPACE/${CONFIG_FILE}" | tail -n 1)
+          fi
+
+          if [ -z "${IMAGE_PATH}" ] || [ ! -f "${IMAGE_PATH}" ]; then
+            echo "Erro: tarball não encontrado em '${IMAGE_PATH}'"
+            exit 1
           fi
 
           echo "Tarball bruto gerado em: ${IMAGE_PATH}"
