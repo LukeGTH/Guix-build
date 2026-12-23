@@ -112,44 +112,166 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/dist"
           WORK_DIR="/tmp/guix-droidspaces"
           ROOTFS_DIR="${WORK_DIR}/rootfs"
+          CLOSURE_FILE="${WORK_DIR}/closure.txt"
           sudo rm -rf "${WORK_DIR}"
           mkdir -p "${ROOTFS_DIR}"
 
           df -h
 
+          # 1. Compila a derivação do sistema (sem acionar image.tar.gz.drv)
           if [ -f "channels.scm" ]; then
-            IMAGE_PATH=$(sudo -i guix time-machine -C "$GITHUB_WORKSPACE/channels.scm" -- \
-              system image \
-              --image-type=tarball \
+            SYSTEM_PATH=$(sudo -i guix time-machine -C "$GITHUB_WORKSPACE/channels.scm" -- \
+              system build \
               --system="${GUIX_SYSTEM}" \
               "$GITHUB_WORKSPACE/${CONFIG_FILE}" | tail -n 1)
           else
-            IMAGE_PATH=$(sudo -i guix system image \
-              --image-type=tarball \
+            SYSTEM_PATH=$(sudo -i guix system build \
               --system="${GUIX_SYSTEM}" \
               "$GITHUB_WORKSPACE/${CONFIG_FILE}" | tail -n 1)
           fi
 
-          if [ -z "${IMAGE_PATH}" ] || [ ! -f "${IMAGE_PATH}" ]; then
-            echo "Erro: tarball não encontrado em '${IMAGE_PATH}'"
+          if [ -z "${SYSTEM_PATH}" ] || [ ! -d "${SYSTEM_PATH}" ]; then
+            echo "Erro: derivação do sistema inválida: '${SYSTEM_PATH}'"
             exit 1
           fi
+          echo "Sistema compilado em: ${SYSTEM_PATH}"
 
-          echo "Tarball bruto gerado em: ${IMAGE_PATH}"
+          # 2. Lista a closure completa de runtime e copia para o rootfs
+          sudo -i guix gc -R "${SYSTEM_PATH}" | sudo tee "${CLOSURE_FILE}" > /dev/null
+          echo "Itens na closure: $(wc -l < "${CLOSURE_FILE}")"
 
-          # Extrai preservando donos numéricos, permissões, setuid e hardlinks
-          sudo tar --numeric-owner -xpf "${IMAGE_PATH}" -C "${ROOTFS_DIR}"
+          sudo mkdir -p "${ROOTFS_DIR}/gnu/store"
+          sudo xargs -a "${CLOSURE_FILE}" -d '\n' -r cp -a --reflink=auto -t "${ROOTFS_DIR}/gnu/store/"
+          sudo chmod 1775 "${ROOTFS_DIR}/gnu/store"
+          sudo chown 0:0 "${ROOTFS_DIR}/gnu/store"
 
-          # Injeta /sbin/init, /bin/sh, /usr/bin/env e /etc/os-release para primeiro boot
-          sudo python3 - "${ROOTFS_DIR}" "$GITHUB_WORKSPACE/${CONFIG_FILE}" <<'PY'
+          # Para o daemon para copiar o subconjunto do db.sqlite sem lock/WAL pendente
+          sudo systemctl stop guix-daemon
+
+          # 3. Cria db.sqlite limpo, links de geração, /sbin/init, /bin/sh, /usr/bin/env e /etc/os-release
+          sudo python3 - "${ROOTFS_DIR}" "$GITHUB_WORKSPACE/${CONFIG_FILE}" "${CLOSURE_FILE}" "${SYSTEM_PATH}" <<'PY'
           import glob
           import os
           import shutil
+          import sqlite3
           import sys
           import textwrap
 
           rootfs = os.path.abspath(sys.argv[1])
           config_src = sys.argv[2]
+          closure_file = sys.argv[3]
+          system_path = sys.argv[4].rstrip("/")
+
+          with open(closure_file, "r", encoding="utf-8") as f:
+              closure = [line.strip() for line in f if line.strip()]
+          closure_set = set(closure)
+
+          # Cria diretórios base do sistema e do Guix
+          for d in (
+              "bin",
+              "dev",
+              "etc",
+              "proc",
+              "root",
+              "run",
+              "sbin",
+              "sys",
+              "tmp",
+              "usr/bin",
+              "var/guix/daemon-socket",
+              "var/guix/db",
+              "var/guix/gcroots",
+              "var/guix/profiles",
+              "var/guix/substitute/cache",
+              "var/guix/temproots",
+              "var/guix/userpool",
+          ):
+              os.makedirs(os.path.join(rootfs, d), exist_ok=True)
+          os.chmod(os.path.join(rootfs, "tmp"), 0o1777)
+          os.chmod(os.path.join(rootfs, "root"), 0o700)
+
+          # Popula /var/guix/db/db.sqlite copiando schema + closure do host
+          host_db = "/var/guix/db/db.sqlite"
+          dst_db = os.path.join(rootfs, "var/guix/db/db.sqlite")
+          if os.path.exists(dst_db):
+              os.unlink(dst_db)
+
+          src = sqlite3.connect(f"file:{host_db}?mode=ro", uri=True)
+          dst = sqlite3.connect(dst_db)
+
+          user_version = src.execute("PRAGMA user_version").fetchone()[0]
+          dst.execute("PRAGMA journal_mode = DELETE")
+          dst.execute("PRAGMA foreign_keys = OFF")
+
+          # Copia tabelas primeiro, depois índices/triggers/views
+          for (sql,) in src.execute(
+              "SELECT sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL"
+          ):
+              dst.execute(sql)
+
+          vp_cols = [row[1] for row in src.execute("PRAGMA table_info(ValidPaths)").fetchall()]
+          non_id_cols = [c for c in vp_cols if c != "id"]
+          select_sql_cols = ", ".join(["id"] + non_id_cols)
+          insert_sql_cols = ", ".join(non_id_cols)
+          insert_placeholders = ", ".join(["?"] * len(non_id_cols))
+
+          id_map = {}
+          for i in range(0, len(closure), 500):
+              chunk = closure[i : i + 500]
+              q_marks = ", ".join(["?"] * len(chunk))
+              rows = src.execute(
+                  f"SELECT {select_sql_cols} FROM ValidPaths WHERE path IN ({q_marks})",
+                  chunk,
+              ).fetchall()
+              for row in rows:
+                  old_id = row[0]
+                  cur = dst.execute(
+                      f"INSERT INTO ValidPaths ({insert_sql_cols}) VALUES ({insert_placeholders})",
+                      row[1:],
+                  )
+                  id_map[old_id] = cur.lastrowid
+
+          if len(id_map) != len(closure_set):
+              raise RuntimeError(
+                  f"Divergência no db.sqlite: {len(id_map)} registros encontrados para {len(closure_set)} itens na closure"
+              )
+
+          old_ids = list(id_map.keys())
+          refs_count = 0
+          for i in range(0, len(old_ids), 500):
+              chunk = old_ids[i : i + 500]
+              q_marks = ", ".join(["?"] * len(chunk))
+              for referrer, reference in src.execute(
+                  f"SELECT referrer, reference FROM Refs WHERE referrer IN ({q_marks})",
+                  chunk,
+              ):
+                  if referrer in id_map and reference in id_map:
+                      dst.execute(
+                          "INSERT INTO Refs (referrer, reference) VALUES (?, ?)",
+                          (id_map[referrer], id_map[reference]),
+                      )
+                      refs_count += 1
+
+          for (sql,) in src.execute(
+              "SELECT sql FROM sqlite_master WHERE type IN ('index', 'trigger', 'view') AND sql IS NOT NULL"
+          ):
+              dst.execute(sql)
+
+          dst.execute(f"PRAGMA user_version = {int(user_version)}")
+          dst.execute("PRAGMA foreign_keys = ON")
+          dst.commit()
+
+          fk_issues = dst.execute("PRAGMA foreign_key_check").fetchall()
+          if fk_issues:
+              raise RuntimeError(f"Erro de chave estrangeira no db.sqlite: {fk_issues[:5]}")
+          integrity = dst.execute("PRAGMA integrity_check").fetchone()[0]
+          if integrity != "ok":
+              raise RuntimeError(f"Falha de integridade no db.sqlite: {integrity}")
+
+          src.close()
+          dst.close()
+          os.chmod(dst_db, 0o644)
+          print(f"db.sqlite criado com {len(id_map)} ValidPaths e {refs_count} Refs (integrity={integrity})")
 
           def resolve_in_rootfs(rel_path):
               """Resolve symlinks (relativos ou absolutos) sem sair de rootfs."""
@@ -165,8 +287,8 @@ jobs:
                       cur = os.path.normpath(os.path.join(os.path.dirname(cur), target)).lstrip("/")
               raise RuntimeError(f"Muitos symlinks ao resolver {rel_path}")
 
-          def find_binary(system_path, name, store_glob):
-              cand_rel = os.path.join(system_path.lstrip("/"), "profile", "bin", name)
+          def find_binary(sys_path, name, store_glob):
+              cand_rel = os.path.join(sys_path.lstrip("/"), "profile", "bin", name)
               if os.path.lexists(os.path.join(rootfs, cand_rel)):
                   return resolve_in_rootfs(cand_rel)
               matches = sorted(glob.glob(os.path.join(rootfs, "gnu/store", store_glob)))
@@ -175,20 +297,15 @@ jobs:
               return "/" + os.path.relpath(matches[-1], rootfs)
 
           def force_symlink(target, link_rel):
-              dst = os.path.join(rootfs, link_rel.lstrip("/"))
-              os.makedirs(os.path.dirname(dst), exist_ok=True)
-              if os.path.lexists(dst):
-                  os.unlink(dst)
-              os.symlink(target, dst)
+              dst_link = os.path.join(rootfs, link_rel.lstrip("/"))
+              os.makedirs(os.path.dirname(dst_link), exist_ok=True)
+              if os.path.lexists(dst_link):
+                  os.unlink(dst_link)
+              os.symlink(target, dst_link)
 
-          # Descobre a geração do sistema (/var/guix/profiles/system -> /gnu/store/...-system)
-          if os.path.lexists(os.path.join(rootfs, "var/guix/profiles/system")):
-              system_path = resolve_in_rootfs("var/guix/profiles/system")
-          else:
-              systems = sorted(glob.glob(os.path.join(rootfs, "gnu/store", "*-system")))
-              if not systems:
-                  raise RuntimeError("Nenhuma geração *-system encontrada em /gnu/store")
-              system_path = "/" + os.path.relpath(systems[-1], rootfs)
+          # Geração inicial do sistema
+          force_symlink(system_path, "var/guix/profiles/system-1-link")
+          force_symlink("system-1-link", "var/guix/profiles/system")
 
           bash_bin = find_binary(system_path, "bash", "*-bash-*/bin/bash")
           env_bin = find_binary(system_path, "env", "*-coreutils-*/bin/env")
@@ -205,7 +322,6 @@ jobs:
 
           # Stub /sbin/init (substituído pelo special-files-service-type na ativação)
           init_path = os.path.join(rootfs, "sbin/init")
-          os.makedirs(os.path.dirname(init_path), exist_ok=True)
           if os.path.lexists(init_path):
               os.unlink(init_path)
           init_script = textwrap.dedent(f"""\
@@ -235,7 +351,6 @@ jobs:
 
           # /etc/os-release para identificação no painel do Droidspaces
           os_release = os.path.join(rootfs, "etc/os-release")
-          os.makedirs(os.path.dirname(os_release), exist_ok=True)
           if not os.path.lexists(os_release):
               os_release_content = textwrap.dedent("""\
                   NAME="GNU Guix"
@@ -246,10 +361,6 @@ jobs:
               with open(os_release, "w", encoding="utf-8") as f:
                   f.write(os_release_content)
 
-          # Diretórios de runtime e cópia do config.scm para reconfigure futuro
-          for d in ("run", "tmp", "proc", "sys", "dev", "etc"):
-              os.makedirs(os.path.join(rootfs, d), exist_ok=True)
-          os.chmod(os.path.join(rootfs, "tmp"), 0o1777)
           shutil.copy2(config_src, os.path.join(rootfs, "etc/config.scm"))
           PY
 
@@ -266,11 +377,6 @@ jobs:
         run: |
           echo "=== Espaço em disco ==="
           df -h
-          echo "=== Logs de image.tar.gz.drv ==="
-          for LOG in $(sudo find /var/log/guix/drvs -name '*image.tar.gz.drv*' 2>/dev/null || true); do
-            echo "--- $LOG ---"
-            sudo zcat -f "$LOG" | tail -n 120
-          done
           echo "=== Último log modificado em /var/log/guix/drvs ==="
           LAST_LOG=$(sudo find /var/log/guix/drvs -type f -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -n 1 | cut -d' ' -f2- || true)
           if [ -n "${LAST_LOG}" ]; then
